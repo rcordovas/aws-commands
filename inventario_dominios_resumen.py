@@ -2,6 +2,7 @@
 """Inventario de dominios web, backends Nginx/Docker y correlación local.
 Python 3.8+. GET /?probe_id=UUID, sin credenciales ni redirecciones.
 CSV consolidado de seis columnas: dominios y servicios web sin dominio asociado.
+Destino DNS incluye el FQDN del ELB detectado por DNS o Route 53 (--route53).
 No modifica configuración ni registros.
 """
 import argparse
@@ -38,7 +39,7 @@ APP_KEYS = {"VIRTUAL_HOST", "APP_DOMAIN", "PUBLIC_DOMAIN", "SITE_DOMAIN", "SERVE
             "ALLOWED_HOSTS", "SERVER_DOMAIN", "DOMAIN_NAME"}
 ENV_RE = re.compile(r'^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*[:=]\s*(.*?)\s*[,;]?\s*$', re.M)
 PROBE_RE = re.compile(r'(?i)probe_id=([a-f0-9]{32})(?![a-f0-9])')
-PROBE_AGENT = "Inventario-Dominios-Resumen/1.0"
+PROBE_AGENT = "Inventario-Dominios-Resumen/1.1"
 ACCESS_STATUS = re.compile(r'(?i)(?:HTTP/\d(?:\.\d+)?["\']?\s+[1-5]\d{2}\b|["\']?(?:status(?:_code)?|statusCode|DownstreamStatus|OriginStatus)["\']?\s*[:=]\s*["\']?[1-5]\d{2}\b|\bGET\s+\S+\s+[1-5]\d{2}\b)')
 COMMON_HTTP = {80,81,3000,3010,3020,4000,5000,5001,5173,5601,7000,8000,8008,
                8080,8081,8082,8088,8090,8765,8770,8888,9000,9090}
@@ -349,6 +350,14 @@ def numeric_addresses(addresses):
     return list(dict.fromkeys(out))
 
 
+def is_elb_dns(name):
+    """DNS de ELB clásico y v2: región antes o después de la etiqueta elb."""
+    name = normalize(name)
+    return bool(name and (
+        name.endswith((".elb.amazonaws.com", ".elb.amazonaws.com.cn"))
+        or re.search(r"\.elb\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?$", name)))
+
+
 def dns_details(domain, instance_ips, route53, use_dig=True):
     """Resuelve el destino real del cliente y, si hay dig, consulta A/AAAA/CNAME."""
     try:
@@ -372,14 +381,33 @@ def dns_details(domain, instance_ips, route53, use_dig=True):
         ips = dns_ips or resolver_ips
     else:
         ips = resolver_ips
-    aliases.update(route53.get(domain, set()))
+        # Alternativa sin dig: algunos resolvers devuelven el nombre canónico.
+        # No deducir el balanceador únicamente a partir de una IP.
+        if addresses:
+            try:
+                for _, _, _, canonical, _ in socket.getaddrinfo(
+                        domain, 0, type=socket.SOCK_STREAM, flags=socket.AI_CANONNAME):
+                    name = normalize(canonical)
+                    if name and name != domain:
+                        aliases.add(name)
+            except (OSError, ValueError):
+                pass
+    route_aliases = {name for v in route53.get(domain, set()) if (name := normalize(v))}
+    # Preferir el destino visible en el DNS/resolver de esta instancia.
+    # Los Alias de Route 53 pueden representar varios destinos configurados.
+    dns_elbs = sorted(a for a in aliases if is_elb_dns(a))
+    route_elbs = sorted(a for a in route_aliases if is_elb_dns(a))
     target = ""
-    if any(a.endswith(".elb.amazonaws.com") or a.endswith(".elb.amazonaws.com.cn") for a in aliases):
-        target = "ELB (CNAME/Alias)"
+    if dns_elbs:
+        target = "ELB (CNAME/Alias): " + " | ".join(dns_elbs)
     elif any(a.endswith(".cloudfront.net") for a in aliases):
         target = "CloudFront (CNAME/Alias)"
-    elif aliases:
-        target = "CNAME/Alias: " + "; ".join(sorted(aliases))
+    elif route_elbs:
+        target = "ELB (CNAME/Alias): " + " | ".join(route_elbs) + " (Route53)"
+    elif any(a.endswith(".cloudfront.net") for a in route_aliases):
+        target = "CloudFront (CNAME/Alias)"
+    elif aliases or route_aliases:
+        target = "CNAME/Alias: " + " | ".join(sorted(aliases | route_aliases))
     if not ips:
         result = "SIN_A_AAAA/ERROR_DNS"
     elif not instance_ips:
@@ -400,38 +428,74 @@ def dns_details(domain, instance_ips, route53, use_dig=True):
 
 
 def route53_aliases(domains):
-    """Opcional: consulta de lectura con AWS CLI y permisos Route53."""
+    """Lectura opcional de Alias/CNAME, incluyendo cadenas entre zonas accesibles."""
     result = defaultdict(set)
-    if not shutil.which("aws"):
+    if not domains:
         return result
+    if not shutil.which("aws"):
+        print("Aviso: --route53 requiere AWS CLI; se continúa con DNS.", file=sys.stderr)
+        return result
+
     def aws_json(command):
         try:
-            return json.loads(run(["aws", "--no-cli-pager", "--cli-connect-timeout", "5",
-                                   "--cli-read-timeout", "10", *command, "--output", "json"],
-                                  timeout=25) or "{}")
+            raw = run(["aws", "--no-cli-pager", "--cli-connect-timeout", "5",
+                       "--cli-read-timeout", "10", *command, "--output", "json"], timeout=25)
+            if not raw:
+                print("Aviso: consulta Route 53 no disponible (" + command[1]
+                      + "); revisar permisos/credenciales. Se continúa con DNS.", file=sys.stderr)
+                return {}
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
         except (ValueError, TypeError):
             return {}
-    zones = aws_json(["route53", "list-hosted-zones"]).get("HostedZones", [])
-    for zone in zones:
-        name = str(zone.get("Name", "")).rstrip(".").lower()
-        if not name:
-            continue
-        interested = {d for d in domains if d == name or d.endswith("." + name)}
-        if not interested or not zone.get("Id"):
-            continue
-        records = aws_json(["route53", "list-resource-record-sets", "--hosted-zone-id",
-                            zone["Id"]]).get("ResourceRecordSets", [])
-        for record in records:
-            name = str(record.get("Name", "")).rstrip(".").lower()
-            if name not in interested:
+
+    zones = aws_json(["route53", "list-hosted-zones"]).get("HostedZones", []) or []
+    zone_cache = {}
+
+    def zone_records(zone):
+        zid = zone["Id"]
+        if zid not in zone_cache:
+            mapping = defaultdict(set)
+            records = aws_json(["route53", "list-resource-record-sets",
+                                "--hosted-zone-id", zid]).get("ResourceRecordSets", []) or []
+            for record in records:
+                if record.get("Type") not in ("A", "AAAA", "CNAME"):
+                    continue
+                name = normalize(record.get("Name"))
+                if not name:
+                    continue
+                alias = record.get("AliasTarget") or {}
+                if alias.get("DNSName"):
+                    target = normalize(alias["DNSName"])
+                    if target:
+                        mapping[name].add(target)
+                elif record.get("Type") == "CNAME":
+                    for value in record.get("ResourceRecords", []):
+                        target = normalize(value.get("Value"))
+                        if target:
+                            mapping[name].add(target)
+            zone_cache[zid] = mapping
+        return zone_cache[zid]
+
+    for domain in domains:
+        seen, pending = {domain}, [(domain, 0)]
+        while pending:
+            name, depth = pending.pop()
+            if depth >= 8:
                 continue
-            alias = record.get("AliasTarget") or {}
-            if alias.get("DNSName"):
-                result[name].add(alias["DNSName"].rstrip(".").lower())
-            elif record.get("Type") == "CNAME":
-                for value in record.get("ResourceRecords", []):
-                    if value.get("Value"):
-                        result[name].add(value["Value"].rstrip(".").lower())
+            # Los registros pueden existir en zonas públicas y privadas.
+            for zone in zones:
+                zone_name = str(zone.get("Name", "")).rstrip(".").lower()
+                if not zone_name or not zone.get("Id") or not (
+                        name == zone_name or name.endswith("." + zone_name)):
+                    continue
+                for target in zone_records(zone).get(name, set()):
+                    if target == domain:
+                        continue
+                    result[domain].add(target)
+                    if target not in seen and not is_elb_dns(target) and not target.endswith(".cloudfront.net"):
+                        seen.add(target)
+                        pending.append((target, depth + 1))
     return result
 
 
@@ -1370,8 +1434,12 @@ class Inventory:
 
     @staticmethod
     def compact_dns(value):
+        marker = "ELB (CNAME/Alias): "
+        if marker in value:
+            # Preservar el FQDN, no las IP transitorias del balanceador.
+            return "ELB: " + value.split(marker, 1)[1].split("; ", 1)[0]
         if "ELB (CNAME/Alias)" in value:
-            return "ELB"
+            return "ELB (nombre no identificado)"
         if "CloudFront (CNAME/Alias)" in value:
             return "CloudFront"
         if value.startswith("Sí (IP coincide)"):
@@ -1580,7 +1648,7 @@ def main():
     p.add_argument("--log-wait", type=float, default=15, help="Segundos de espera después de las pruebas para correlación de logs (def. 15)")
     p.add_argument("--instance-ip", action="append", default=[], help="IP adicional de la instancia para comparar DNS; repetible")
     p.add_argument("--no-imds", action="store_true", help="Omitir consulta de direcciones propias mediante IMDSv2")
-    p.add_argument("--route53", action="store_true", help="Consultar Alias/CNAME Route53 mediante AWS CLI y permisos de lectura, si disponibles")
+    p.add_argument("--route53", action="store_true", help="Consultar Alias/CNAME de Route 53 y mostrar el DNS del ELB (requiere AWS CLI y permisos de lectura)")
     p.add_argument("--direct-http-port", action="append", type=int, default=[], help="Puerto HTTP backend adicional; repetible")
     p.add_argument("--direct-https-port", action="append", type=int, default=[], help="Puerto HTTPS backend adicional; repetible")
     p.add_argument("--max-direct-ports", type=int, default=8, help="Máximo de pruebas directas por protocolo y dominio (def. 8)")
